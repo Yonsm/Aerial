@@ -453,6 +453,54 @@ PY
   ((n)) && echo "    [remap_name] 已重命名 ${n} 个应用" || echo "    [remap_name] 应用名称均已是目标值，跳过"
 }
 
+remap_icon() {
+  ensure_phone || return 0
+  local n
+  n=$(python3 - "$STATE" "$URL" <<'PY'
+import http.client, json, sys, urllib.parse
+
+ICONS = {
+    "org.smarttube.stable": "com.google.android.youtube.tv",
+    "blbl.cat3399": "com.xiaodianshi.tv.yst",
+}
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+cur = {a["key"]: a for a in d.get("apps", []) if not a.get("source")}
+todo = [(k, v) for k, v in ICONS.items() if k in cur and cur[k].get("icon") == "own"]
+if not todo:
+    print(0); sys.exit(0)
+u = urllib.parse.urlparse(sys.argv[2])
+base = u.path.rstrip("/")
+def call(method, path, body=None):
+    c = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=20)
+    hdr = {"Connection": "close"}
+    if body is not None:
+        hdr["Content-Type"] = "application/x-www-form-urlencoded"
+    c.request(method, base + path, body=body, headers=hdr)
+    resp = c.getresponse()
+    data = resp.read()
+    c.close()
+    if resp.status != 200:
+        return {}
+    try:
+        return json.loads(data or "{}")
+    except ValueError:
+        return {}
+
+lib = call("GET", "/api/library/all")
+choices = {a["app"]: a["choices"][0]["id"] for a in lib.get("apps", []) if a.get("choices")}
+done = 0
+for k, src in todo:
+    cid = choices.get(src)
+    if not cid: continue
+    body = urllib.parse.urlencode({"app": k, "pick": "library", "from": src, "choice": cid})
+    if call("POST", "/api/icon/pick", body).get("saved"):
+        done += 1
+print(done)
+PY
+  )
+  ((n)) && echo "    [remap_icon] 已映射 ${n} 个应用图标" || echo "    [remap_icon] 应用图标均已就绪，跳过"
+}
+
 # ---- 主流程 ----
 need adb
 
@@ -539,6 +587,7 @@ STEPS=(
   "setup_home|启动 Aerial、AOT 预编译并设为默认桌面或开启 Home Guard"
   "refine_config|双排主屏、去玻璃底板、大时钟、全显名称、Lite 动效"
   "remap_name|将爱奇艺/优酷/B站/YouTube/SmartTube/蜂蜜/TVBox 等改为简短中文名"
+  "remap_icon|将 SmartTube/Blbl 图标映射到官方 YouTube/哔哩哔哩图标库"
 )
 echo ""
 echo "默认配置包含："

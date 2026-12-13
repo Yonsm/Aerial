@@ -4,11 +4,12 @@
 set -euo pipefail
 
 BASE_DIR=$([[ -f "$0" ]] && (cd "$(dirname "$0")" && pwd) || pwd)
+KS="$HOME/.android/release.jks" KS_PASS="android" KS_ALIAS="key0"
 DEFAULT_URLS=(
   "https://aerial.qust.me/download/aerial-standard.apk"
   "https://github.com/pengchujin/aerial-tv/releases/latest/download/aerial-standard.apk"
 )
-SERIAL="" PKG="app.orchard.tv"
+SERIAL="" PKG="app.orchard.tv" IS_XIAOMI=""
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/aerial.XXXXXX")
 
 trap 'rm -rf "$TMP"' EXIT
@@ -77,6 +78,104 @@ choose_device() {
   echo "    已选择设备：$SERIAL"
 }
 
+is_xiaomi_tv() {
+  if [[ -z "$IS_XIAOMI" ]]; then
+    local p
+    p=$(adb_run shell 'echo "$(getprop ro.product.manufacturer) $(getprop ro.product.brand) $(getprop ro.product.model)"' 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+    if [[ "$p" =~ (xiaomi|redmi|mitv) ]] || [[ -n "$(adb_run shell pm path com.mitv.tvhome 2>/dev/null | tr -d '\r')" ]]; then
+      IS_XIAOMI=1
+    else
+      IS_XIAOMI=0
+    fi
+  fi
+  ((IS_XIAOMI))
+}
+
+repackage_apk() {
+  local in_apk=$1 new_pkg=$2 out_apk="$TMP/repacked.apk" d bt
+  for d in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Library/Android/sdk"; do
+    [[ -n "$d" ]] || continue
+    bt=$(ls -1d "$d"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)
+    [[ -n "$bt" ]] && export PATH="$bt:$PATH" && break
+  done
+  need apktool zipalign apksigner python3
+  [[ -f "$KS" ]] || need keytool
+
+  echo "==> 解包、改为 $new_pkg 并关闭更新检查"
+  apktool d -f -p "$TMP/fw" -o "$TMP/src" "$in_apk" >/dev/null
+  python3 - "$TMP/src" "$new_pkg" <<'PY'
+import glob, os, re, sys
+root, target = sys.argv[1], sys.argv[2]
+mf = os.path.join(root, "AndroidManifest.xml")
+xml = open(mf, encoding="utf-8").read()
+m_pkg = re.search(r'\bpackage="([^"]+)"', xml)
+if not m_pkg:
+    sys.exit("AndroidManifest.xml 缺少 package 属性")
+orig = m_pkg.group(1)
+
+xml = re.sub(r'(android:name=")(\.[^"]+")', lambda m: f"{m.group(1)}{orig}{m.group(2)}", xml)
+xml = re.sub(rf'(\bpackage="){re.escape(orig)}"', rf'\g<1>{target}"', xml, count=1)
+xml = re.sub(rf'(android:authorities="){re.escape(orig)}(?=[."])', rf'\g<1>{target}', xml)
+open(mf, "w", encoding="utf-8").write(xml)
+
+for rel in ("res/xml/revival_account.xml", "res/xml/revival_sync.xml"):
+    p = os.path.join(root, rel)
+    if os.path.isfile(p):
+        s = open(p, encoding="utf-8").read().replace(f'"{orig}"', f'"{target}"')
+        open(p, "w", encoding="utf-8").write(s)
+
+files = glob.glob(os.path.join(root, "smali*", "app/orchard/tv/update/Updates.smali"))
+if not files:
+    for smali_dir in glob.glob(os.path.join(root, "smali*")):
+        for dirpath, _, fns in os.walk(smali_dir):
+            for fn in fns:
+                if not fn.endswith(".smali"):
+                    continue
+                p = os.path.join(dirpath, fn)
+                s = open(p, encoding="utf-8", errors="ignore").read()
+                if '"AerialUpdates"' in s and '"https://aerial.qust.me/download/aerial-standard.apk"' in s:
+                    files.append(p)
+if not files:
+    sys.exit("未找到 Updates.smali（含混淆类），请检查 APK 结构")
+
+pat_plain = re.compile(r'(\.method[^\n]*\bcheckIfStale(?:\$default)?\([^\n]*\)V).*?\.end method', re.S)
+pat_void = re.compile(r'(\.method[^\n]*\([^\n]*\)V).*?\.end method', re.S)
+stub = r'\1\n    .locals 0\n\n    return-void\n.end method'
+triggers = ('"forced"', '"network"', '"control center"', '"home"')
+
+for p in files:
+    src = open(p, encoding="utf-8").read()
+    new, n = pat_plain.subn(stub, src)
+    if n == 0:
+        matched = [0]
+        def repl(m):
+            if all(t in m.group(0) for t in triggers):
+                matched[0] += 1
+                return m.group(1) + '\n    .locals 0\n\n    return-void\n.end method'
+            return m.group(0)
+        new, n = pat_void.sub(repl, src), matched[0]
+    if n == 0:
+        sys.exit("未匹配到更新检查方法（checkIfStale），请检查上游是否改名")
+    open(p, "w", encoding="utf-8").write(new)
+PY
+
+  if [[ ! -f "$KS" ]]; then
+    mkdir -p "$(dirname "$KS")"
+    echo "==> 自动生成签名密钥：${KS}（alias=${KS_ALIAS}）"
+    keytool -genkeypair -keystore "$KS" -storepass "$KS_PASS" -keypass "$KS_PASS" \
+      -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Aerial" >/dev/null 2>&1
+  fi
+
+  echo "==> 重打包并签名"
+  apktool b -p "$TMP/fw" -o "$TMP/raw.apk" "$TMP/src" >/dev/null
+  zipalign -p -f 4 "$TMP/raw.apk" "$TMP/aligned.apk"
+  apksigner sign --ks "$KS" --ks-key-alias "$KS_ALIAS" \
+    --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" --out "$out_apk" "$TMP/aligned.apk"
+  rm -f "${out_apk}.idsig"
+  apksigner verify "$out_apk" >/dev/null 2>&1 || die "APK 签名校验失败"
+  APK="$out_apk" PKG="$new_pkg"
+}
+
 # ---- 主流程 ----
 need adb
 
@@ -113,8 +212,24 @@ fi
 # 2. 选择安装目标
 choose_device
 
-# 3. 安装 APK
+# 3. 确定目标包名（小米推荐改，其他设备默认不改；改包名即禁用更新）
+TARGET_PKG="$PKG"
 echo ""
+echo "当前包名：${PKG}（修改包名后将自动禁用应用内更新检查）"
+if is_xiaomi_tv; then
+  ask_yn "检测到小米/红米电视，建议改为 com.ts.launcher 以规避系统限制，是否修改？" Y && TARGET_PKG="com.ts.launcher"
+else
+  if ask_yn "是否修改包名（不改可保留官方自动更新）？" N; then
+    ask "请输入目标包名 [默认 com.ts.launcher]: " custom_pkg
+    custom_pkg=$(trim "${custom_pkg:-com.ts.launcher}")
+    [[ "$custom_pkg" =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$ ]] || die "包名格式无效：$custom_pkg"
+    TARGET_PKG="$custom_pkg"
+  fi
+fi
+
+# 4. 安装 APK
+echo ""
+[[ "$TARGET_PKG" != "$PKG" ]] && repackage_apk "$APK" "$TARGET_PKG"
 echo "==> 正在安装到 ${SERIAL}（包名：${PKG}）..."
 INSTALL_OUT=$(adb_run install -r "$APK" 2>&1) || true
 if [[ "$INSTALL_OUT" == *INSTALL_FAILED_UPDATE_INCOMPATIBLE* ]]; then

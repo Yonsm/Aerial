@@ -421,6 +421,38 @@ ensure_phone() {
   done
 }
 
+remap_name() {
+  ensure_phone || return 0
+  local n
+  n=$(python3 - "$STATE" "$URL" <<'PY'
+import http.client, json, sys, urllib.parse
+
+NAMES = {
+    "com.gitvdemo.video": "爱奇艺果", "com.cibn.tv": "优酷酷喵", "com.xiaodianshi.tv.yst": "哔哩云视",
+    "blbl.cat3399": "哔哩哔哩", "com.google.android.youtube.tv": "油管视频", "org.smarttube.stable": "智能油管",
+    "com.fongmi.android.tv": "蜂蜜影视", "com.github.tvbox.osc": "宝盒影视", "com.github.tvbox.osc.tk": "宝盒影视",
+    "com.sony.dtv.sonyselect": "索尼精选", "com.aios.osbot.tv": "小米龙虾",
+}
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+cur = {a["key"]: a.get("label", "") for a in d.get("apps", []) if not a.get("source")}
+todo = [(k, v) for k, v in NAMES.items() if k in cur and cur[k] != v]
+if not todo:
+    print(0); sys.exit(0)
+u = urllib.parse.urlparse(sys.argv[2])
+conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=5)
+path = u.path.rstrip("/") + "/api/app/name"
+for k, v in todo:
+    body = urllib.parse.urlencode({"app": k, "name": v})
+    conn.request("POST", path, body=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    resp = conn.getresponse(); resp.read()
+    if resp.will_close: conn.close()
+conn.close()
+print(len(todo))
+PY
+  )
+  ((n)) && echo "    [remap_name] 已重命名 ${n} 个应用" || echo "    [remap_name] 应用名称均已是目标值，跳过"
+}
+
 # ---- 主流程 ----
 need adb
 
@@ -506,6 +538,7 @@ STEPS=(
   "grant_permissions|授予悬浮窗、无障碍、通知监听等 ADB 权限（接管桌面必需）"
   "setup_home|启动 Aerial、AOT 预编译并设为默认桌面或开启 Home Guard"
   "refine_config|双排主屏、去玻璃底板、大时钟、全显名称、Lite 动效"
+  "remap_name|将爱奇艺/优酷/B站/YouTube/SmartTube/蜂蜜/TVBox 等改为简短中文名"
 )
 echo ""
 echo "默认配置包含："

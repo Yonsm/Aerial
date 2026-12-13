@@ -245,6 +245,12 @@ setup_home() {
   ((changed)) && echo "    [setup_home] 已启动并开启 Home Guard 无障碍接管" || echo "    [setup_home] Home Guard 与预编译已就绪，跳过"
 }
 
+refine_config() {
+  adb_run shell am broadcast -f 0x00000020 -a app.orchard.tv.CONFIG -n "$PKG/app.orchard.tv.guard.ConfigReceiver" \
+    --ez one_row_home false --ez home_plate false --ez large_clock true --ez show_all_names true --es effects lite >/dev/null
+  echo "    [refine_config] 已完成布局与动效设置"
+}
+
 # ---- 主流程 ----
 need adb
 
@@ -329,6 +335,7 @@ fi
 STEPS=(
   "grant_permissions|授予悬浮窗、无障碍、通知监听等 ADB 权限（接管桌面必需）"
   "setup_home|启动 Aerial、AOT 预编译并设为默认桌面或开启 Home Guard"
+  "refine_config|双排主屏、去玻璃底板、大时钟、全显名称、Lite 动效"
 )
 echo ""
 echo "默认配置包含："

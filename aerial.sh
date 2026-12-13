@@ -91,6 +91,20 @@ is_xiaomi_tv() {
   ((IS_XIAOMI))
 }
 
+apk_version_code() {
+  command -v python3 >/dev/null || return 0
+  python3 - "$1" <<'PY' 2>/dev/null || true
+import io, json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    with zipfile.ZipFile(io.BytesIO(z.read("assets/aerial-dm/31.dm"))) as dm:
+        print(json.loads(dm.read("manifest.json")).get("versionCode", ""))
+PY
+}
+
+installed_version_code() {
+  adb_run shell dumpsys package "$1" 2>/dev/null | awk 'match($0, /versionCode=[0-9]+/) && !v { v = substr($0, RSTART + 12, RLENGTH - 12) } END { if (v) print v }' || true
+}
+
 repackage_apk() {
   local in_apk=$1 new_pkg=$2 out_apk="$TMP/repacked.apk" d bt
   for d in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Library/Android/sdk"; do
@@ -227,20 +241,34 @@ else
   fi
 fi
 
-# 4. 安装 APK
+# 4. 检查版本并安装 APK（相同版本跳过改包与安装）
+APK_VER=$(apk_version_code "$APK")
+CUR_VER=$(installed_version_code "$TARGET_PKG")
 echo ""
-[[ "$TARGET_PKG" != "$PKG" ]] && repackage_apk "$APK" "$TARGET_PKG"
-echo "==> 正在安装到 ${SERIAL}（包名：${PKG}）..."
-INSTALL_OUT=$(adb_run install -r "$APK" 2>&1) || true
-if [[ "$INSTALL_OUT" == *INSTALL_FAILED_UPDATE_INCOMPATIBLE* ]]; then
-  echo "    检测到已安装的 ${PKG} 签名不一致，无法直接覆盖。"
-  if ask_yn "是否卸载旧版 ${PKG} 后重新安装（将清空旧数据）？" Y; then
-    adb_run uninstall "$PKG" >/dev/null 2>&1 || true
-    INSTALL_OUT=$(adb_run install "$APK" 2>&1) || true
+if [[ -n "$APK_VER" && "$APK_VER" == "$CUR_VER" ]]; then
+  PKG="$TARGET_PKG"
+  echo "==> ${SERIAL} 已安装相同版本（${PKG} versionCode=${CUR_VER}），跳过安装。"
+else
+  [[ "$TARGET_PKG" != "$PKG" ]] && repackage_apk "$APK" "$TARGET_PKG"
+  echo "==> 正在安装到 ${SERIAL}（包名：${PKG}）..."
+  INSTALL_OUT=$(adb_run install -r "$APK" 2>&1) || true
+  if [[ "$INSTALL_OUT" == *INSTALL_FAILED_UPDATE_INCOMPATIBLE* ]]; then
+    echo "    检测到已安装的 ${PKG} 签名不一致，无法直接覆盖。"
+    if ask_yn "是否卸载旧版 ${PKG} 后重新安装（将清空旧数据）？" Y; then
+      adb_run uninstall "$PKG" >/dev/null 2>&1 || true
+      INSTALL_OUT=$(adb_run install "$APK" 2>&1) || true
+    fi
   fi
+  echo "$INSTALL_OUT"
+  [[ "$INSTALL_OUT" == *Success* ]] || die "APK 安装失败"
 fi
-echo "$INSTALL_OUT"
-[[ "$INSTALL_OUT" == *Success* ]] || die "APK 安装失败"
+
+# 5. 可选清空数据恢复默认
+echo ""
+if ask_yn "是否先执行 pm clear 清空 ${PKG} 数据以恢复出厂默认？" N; then
+  adb_run shell pm clear "$PKG" >/dev/null
+  echo "    已清空 ${PKG} 数据"
+fi
 
 echo ""
 echo "==> 全部完成"

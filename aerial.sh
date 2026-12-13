@@ -501,6 +501,139 @@ PY
   ((n)) && echo "    [remap_icon] 已映射 ${n} 个应用图标" || echo "    [remap_icon] 应用图标均已就绪，跳过"
 }
 
+sort_order() {
+  ensure_phone || return 0
+  curl -fsS --connect-timeout 5 "$URL/api/state" -o "$STATE" 2>/dev/null || true
+  local third n
+  third=$(adb_run shell pm list packages -3 2>/dev/null | sed 's/^package://' | tr -d '\r' || true)
+  n=$(python3 - "$STATE" "$third" "$URL" <<'PY'
+import bisect, http.client, json, shutil, subprocess, sys, urllib.parse
+
+HIDE = ("com.android.provision", "com.google.android.tv.remote.service")
+PREF = [
+    "net.yonsm.televe", "com.ktcp.video", "com.gitvdemo.video", "com.cibn.tv", "com.hunantv.license",
+    "com.xiaodianshi.tv.yst", "blbl.cat3399", "com.fongmi.android.tv", "com.github.tvbox.osc",
+    "com.github.tvbox.osc.tk", "com.quark.yun.tv", "com.amazing.cloudisk.tv", "net.yonsm.tukulu",
+    "com.netflix.ninja", "com.google.android.youtube.tv", "org.smarttube.stable",
+    "com.apple.atve.androidtv.appletv", "com.disney.disneyplus", "com.amazon.amazonvideo.livingroom",
+    "com.hbo.hbonow", "com.spotify.tv.android", "com.mitv.mivideoplayer",
+]
+TAIL_TOOLS = [
+    # 1. 智能助手 / 家居（小米前置）
+    "com.xiaomi.voicecontrol", "com.xiaomi.smarthome.tv", "com.aios.osbot.tv",
+    # 2. 电视 / 指南 / 播放器 / 相册
+    "com.sony.dtv.tvx", "com.sony.dtv.tvxlauncher.programguide",
+    "com.sony.dtv.smartmediaapp", "com.sony.dtv.osat.video", "com.sony.dtv.osat.music", "com.sony.dtv.osat.album",
+    "com.sony.dtv.livingfit",
+    "com.duokan.videodaily", "com.xiaomi.mitv.tvplayer", "com.xiaomi.mitv.mediaexplorer", "com.mitv.gallery",
+    # 3. 系统工具（投屏 / 镜像 / 管家 / 生活定时）
+    "screnmirroring.com", "com.sony.dtv.networkapp.wifidirect", "com.sony.dtv.airplayapp",
+    "com.xiaomi.mitv.smartshare", "com.xiaomi.miplay", "com.xiaomi.mibox.cast", "com.xiaomi.mitv.tvmanager",
+    "com.xiaomi.tweather", "com.xiaomi.mitv.calendar", "com.mitv.alarmcenter",
+    # 4. 应用市场 / 助手 / 定时与系统辅助（应用中心紧邻电视设置之前）
+    "com.sony.dangbeimarket", "com.sony.dtv.sonyselect", "com.sony.dtv.appassistant", "com.sony.dtv.timers",
+    "com.xiaomi.mitv.appstore", "com.android.vending",
+    "com.xiaomi.mitv.settings", "com.android.tv.settings", "com.android.settings",
+    "com.sony.dtv.braviasyncmenu", "com.sony.dtv.mysony", "com.sony.dtv.smarthelp",
+]
+
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+home = list(dict.fromkeys(t["key"] for t in d.get("layout", {}).get("home", [])))
+third = set(x for x in sys.argv[2].splitlines() if x)
+labels = {a["key"]: (a.get("label") or a.get("name") or a["key"]) for a in d.get("apps", [])}
+
+u = urllib.parse.urlparse(sys.argv[3])
+conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=5)
+path = u.path.rstrip("/") + "/api/layout"
+def post(params):
+    body = urllib.parse.urlencode(params)
+    conn.request("POST", path, body=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    resp = conn.getresponse(); resp.read()
+    if resp.will_close: conn.close()
+
+for k in HIDE:
+    if k in home:
+        post({"op": "hide", "key": k})
+        home.remove(k)
+        print(f"    [sort_order] 已隐藏 {k}", file=sys.stderr)
+
+home_set = set(home)
+t1 = [k for k in PREF if k in home_set]
+used = set(t1)
+t4 = [k for k in TAIL_TOOLS if k in home_set and k not in used]
+used.update(t4)
+special = [k for k in home if k not in used and (k.startswith("input:") or k.startswith("folder:"))]
+used.update(special)
+t2 = [k for k in home if k not in used and k in third]
+t3 = [k for k in home if k not in used and k not in third]
+
+to_sort = t2 + t3
+py_map = {}
+if to_sort and shutil.which("swift"):
+    swift_code = r'''
+import Foundation
+while let line = readLine() {
+    let p = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+    let k = String(p[0]), raw = p.count > 1 ? String(p[1]) : k
+    let m = NSMutableString(string: raw)
+    CFStringTransform(m, nil, kCFStringTransformToLatin, false)
+    CFStringTransform(m, nil, kCFStringTransformStripCombiningMarks, false)
+    print("\(k)\t\((m as String).lowercased().trimmingCharacters(in: .whitespacesAndNewlines))")
+}
+'''
+    inp = "\n".join(f"{k}\t{labels.get(k, k).replace(chr(10), ' ').replace(chr(13), ' ')}" for k in to_sort) + "\n"
+    try:
+        out = subprocess.check_output(["swift", "-e", swift_code], input=inp, text=True, stderr=subprocess.DEVNULL)
+        py_map = dict(line.split("\t", 1) for line in out.splitlines() if "\t" in line)
+    except Exception:
+        pass
+
+key_fn = lambda k: (py_map.get(k, labels.get(k, k).casefold()), k)
+t2.sort(key=key_fn); t3.sort(key=key_fn)
+want = t1 + t2 + t3 + special + t4
+
+if home == want:
+    conn.close(); print(0); sys.exit(0)
+
+# 最长递增子序列（LIS）计算最小移动步数，避免无关磁贴来回跳动
+pos = {k: i for i, k in enumerate(want)}
+tails, tail_idx, prev = [], [], [-1] * len(home)
+for i, k in enumerate(home):
+    v = pos[k]
+    lo = bisect.bisect_left(tails, v)
+    if lo == len(tails): tails.append(v); tail_idx.append(i)
+    else: tails[lo] = v; tail_idx[lo] = i
+    if lo > 0: prev[i] = tail_idx[lo - 1]
+lis, idx = set(), (tail_idx[-1] if tail_idx else -1)
+while idx != -1:
+    lis.add(home[idx]); idx = prev[idx]
+
+cur, placed, moves = list(home), set(lis), []
+for i, k in enumerate(want):
+    if k in placed: continue
+    nxt = next((want[j] for j in range(i + 1, len(want)) if want[j] in placed), None)
+    f = cur.index(k)
+    if nxt is not None:
+        j = cur.index(nxt)
+        tgt = cur[j] if f > j else (cur[j - 1] if f < j - 1 else None)
+    else:
+        tgt = cur[-1] if f < len(cur) - 1 else None
+    if tgt is not None:
+        moves.append((k, tgt))
+        t_idx = cur.index(tgt)
+        cur.pop(f)
+        cur.insert(cur.index(tgt) + (1 if f < t_idx else 0), k)
+    placed.add(k)
+
+for k, tgt in moves:
+    post({"op": "move", "key": k, "target": tgt})
+conn.close()
+print(len(moves))
+PY
+  )
+  ((n)) && echo "    [sort_order] 已完成四段式排序（最小移动 ${n} 步）" || echo "    [sort_order] 主屏顺序已是目标排序，无需调整"
+}
+
 # ---- 主流程 ----
 need adb
 
@@ -588,6 +721,7 @@ STEPS=(
   "refine_config|双排主屏、去玻璃底板、大时钟、全显名称、Lite 动效"
   "remap_name|将爱奇艺/优酷/B站/YouTube/SmartTube/蜂蜜/TVBox 等改为简短中文名"
   "remap_icon|将 SmartTube/Blbl 图标映射到官方 YouTube/哔哩哔哩图标库"
+  "sort_order|隐藏无用系统项，按四段式与拼音顺序整理主屏"
 )
 echo ""
 echo "默认配置包含："

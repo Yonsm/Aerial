@@ -28,6 +28,16 @@ ask_yn() {
   [[ "${ans:-$2}" =~ ^[Yy]([Ee][Ss])?$ ]]
 }
 
+append_secure_setting() {
+  local key=$1 val=$2 cur
+  cur=$(adb_run shell settings get secure "$key" 2>/dev/null | tr -d '\r')
+  case "$cur" in
+    *"$val"*) ;;
+    ""|null) adb_run shell settings put secure "$key" "$val" >/dev/null 2>&1 || true ;;
+    *) adb_run shell settings put secure "$key" "${cur}:${val}" >/dev/null 2>&1 || true ;;
+  esac
+}
+
 download_apk() {
   local out=$1 tmp="$TMP/dl.apk" u; shift
   need curl unzip
@@ -190,6 +200,20 @@ PY
   APK="$out_apk" PKG="$new_pkg"
 }
 
+grant_permissions() {
+  local listener="$PKG/app.orchard.tv.guard.RevivalListener" cur
+  cur=$(adb_run shell settings get secure enabled_notification_listeners 2>/dev/null | tr -d '\r')
+  if [[ "$cur" == *"$listener"* ]] \
+     && adb_run shell dumpsys package "$PKG" 2>/dev/null | grep -F "WRITE_SECURE_SETTINGS: granted=true" >/dev/null \
+     && adb_run shell appops get "$PKG" SYSTEM_ALERT_WINDOW 2>/dev/null | grep -F "allow" >/dev/null; then
+    echo "    [grant_permissions] 权限已就绪，跳过"
+    return 0
+  fi
+  adb_run shell "pm grant '$PKG' android.permission.ACCESS_FINE_LOCATION; pm grant '$PKG' android.permission.WRITE_SECURE_SETTINGS; for op in SYSTEM_ALERT_WINDOW WRITE_SETTINGS REQUEST_INSTALL_PACKAGES GET_USAGE_STATS android:get_usage_stats ACCESS_RESTRICTED_SETTINGS APP_AUTO_START APP_ASSOC_START AUTO_START ASSOC_START; do appops set '$PKG' \"\$op\" allow; done; cmd notification allow_listener '$listener'" >/dev/null 2>&1 || true
+  append_secure_setting enabled_notification_listeners "$listener"
+  echo "    [grant_permissions] 已授予 ADB 系统与通知监听权限"
+}
+
 # ---- 主流程 ----
 need adb
 
@@ -269,6 +293,35 @@ if ask_yn "是否先执行 pm clear 清空 ${PKG} 数据以恢复出厂默认？
   adb_run shell pm clear "$PKG" >/dev/null
   echo "    已清空 ${PKG} 数据"
 fi
+
+# 6. 应用默认配置
+STEPS=(
+  "grant_permissions|授予悬浮窗、无障碍、通知监听等 ADB 权限（接管桌面必需）"
+)
+echo ""
+echo "默认配置包含："
+for i in "${!STEPS[@]}"; do
+  printf '  %d. %-17s — %s\n' "$((i + 1))" "${STEPS[$i]%%|*}" "${STEPS[$i]#*|}"
+done
+ask "是否一键应用全部默认配置？[Y(全部) / n(跳过) / s(逐项询问)]: " mode
+mode=$(trim "$mode")
+
+case "${mode:-Y}" in
+  [Yy]|[Ss])
+    for item in "${STEPS[@]}"; do
+      fn=${item%%|*} desc=${item#*|}
+      if [[ "${mode:-Y}" =~ ^[Yy]$ ]]; then
+        "$fn"
+      else
+        echo ""; echo "${fn}：${desc}"
+        ask_yn "是否执行 ${fn}？" Y && "$fn"
+      fi
+    done
+    ;;
+  *)
+    echo "已跳过默认配置。"
+    ;;
+esac
 
 echo ""
 echo "==> 全部完成"

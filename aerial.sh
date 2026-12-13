@@ -214,6 +214,37 @@ grant_permissions() {
   echo "    [grant_permissions] 已授予 ADB 系统与通知监听权限"
 }
 
+setup_home() {
+  local guard="$PKG/app.orchard.tv.guard.HomeGuardService" home_now cur enabled changed=0
+  if [[ -z "$(adb_run shell pidof "$PKG" 2>/dev/null | tr -d '\r')" ]]; then
+    adb_run shell am start -W -n "$PKG/app.orchard.tv.MainActivity" >/dev/null 2>&1 || die "启动 Aerial 失败"
+    changed=1
+  fi
+  if ! adb_run shell dumpsys package "$PKG" 2>/dev/null | grep -F "status=speed" >/dev/null; then
+    adb_run shell cmd package compile -m speed -f "$PKG" >/dev/null 2>&1 || true
+    changed=1
+  fi
+  home_now=$(adb_run shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME -c android.intent.category.DEFAULT 2>/dev/null | tail -n 1 | tr -d '\r')
+  if [[ "$home_now" != "$PKG"/* ]] && ! is_xiaomi_tv; then
+    adb_run shell cmd role add-role-holder --user 0 android.app.role.HOME "$PKG" >/dev/null 2>&1 \
+      || adb_run shell cmd package set-home-activity --user 0 "$PKG/app.orchard.tv.MainActivity" >/dev/null 2>&1 || true
+    home_now=$(adb_run shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME -c android.intent.category.DEFAULT 2>/dev/null | tail -n 1 | tr -d '\r')
+    [[ "$home_now" == "$PKG"/* ]] && changed=1
+  fi
+  if [[ "$home_now" == "$PKG"/* ]]; then
+    ((changed)) && echo "    [setup_home] 已启动并设为默认桌面（${home_now}）" || echo "    [setup_home] 默认桌面与预编译已就绪，跳过"
+    return 0
+  fi
+  cur=$(adb_run shell settings get secure enabled_accessibility_services 2>/dev/null | tr -d '\r')
+  enabled=$(adb_run shell settings get secure accessibility_enabled 2>/dev/null | tr -d '\r')
+  if [[ "$cur" != *"$guard"* || "$enabled" != "1" ]]; then
+    append_secure_setting enabled_accessibility_services "$guard"
+    adb_run shell settings put secure accessibility_enabled 1 >/dev/null 2>&1 || true
+    changed=1
+  fi
+  ((changed)) && echo "    [setup_home] 已启动并开启 Home Guard 无障碍接管" || echo "    [setup_home] Home Guard 与预编译已就绪，跳过"
+}
+
 # ---- 主流程 ----
 need adb
 
@@ -297,6 +328,7 @@ fi
 # 6. 应用默认配置
 STEPS=(
   "grant_permissions|授予悬浮窗、无障碍、通知监听等 ADB 权限（接管桌面必需）"
+  "setup_home|启动 Aerial、AOT 预编译并设为默认桌面或开启 Home Guard"
 )
 echo ""
 echo "默认配置包含："

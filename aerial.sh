@@ -9,10 +9,11 @@ DEFAULT_URLS=(
   "https://aerial.qust.me/download/aerial-standard.apk"
   "https://github.com/pengchujin/aerial-tv/releases/latest/download/aerial-standard.apk"
 )
-SERIAL="" PKG="app.orchard.tv" IS_XIAOMI=""
+SERIAL="" URL="" PKG="app.orchard.tv" FWD_PORT="" PHONE_SKIP=0 IS_XIAOMI=""
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/aerial.XXXXXX")
+STATE="$TMP/state.json"
 
-trap 'rm -rf "$TMP"' EXIT
+trap 'rm -rf "$TMP"; [[ -n "$FWD_PORT" ]] && adb_run forward --remove "tcp:$FWD_PORT" >/dev/null 2>&1 || true' EXIT
 
 die()      { echo "错误：$*" >&2; exit 1; }
 need()     { for c in "$@"; do command -v "$c" >/dev/null || die "缺少依赖：$c"; done; }
@@ -249,6 +250,175 @@ refine_config() {
   adb_run shell am broadcast -f 0x00000020 -a app.orchard.tv.CONFIG -n "$PKG/app.orchard.tv.guard.ConfigReceiver" \
     --ez one_row_home false --ez home_plate false --ez large_clock true --ez show_all_names true --es effects lite >/dev/null
   echo "    [refine_config] 已完成布局与动效设置"
+}
+
+try_phone() {
+  local input=$1 url
+  [[ -n "$input" ]] || return 1
+  if [[ "$input" =~ ^https?:// ]]; then
+    url="${input%/}"
+  else
+    [[ -n "$FWD_PORT" ]] || FWD_PORT=$(adb_run forward tcp:0 tcp:8790 | tr -d '\r')
+    url="http://localhost:$FWD_PORT/${input#/}"
+    url="${url%/}"
+  fi
+  curl -fsS --connect-timeout 5 "$url/api/state" -o "$STATE" 2>/dev/null || return 1
+  URL="$url"
+}
+
+scan_screen() {
+  command -v swift >/dev/null || return 0
+  adb_run exec-out screencap -p >"$TMP/screen.png" 2>/dev/null && [[ -s "$TMP/screen.png" ]] || return 0
+  swift - "$TMP/screen.png" 2>/dev/null <<'SWIFT' || true
+import Foundation
+import ImageIO
+import Vision
+
+let url = URL(fileURLWithPath: CommandLine.arguments[1])
+let qr = VNDetectBarcodesRequest()
+let txt = VNRecognizeTextRequest()
+txt.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+try? VNImageRequestHandler(url: url).perform([qr, txt])
+for o in qr.results ?? [] {
+    if let s = o.payloadStringValue { print("QR:\(s)") }
+}
+var w = 0.0, h = 0.0
+if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+   let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+   let pw = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+   let ph = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue {
+    w = pw; h = ph
+}
+for o in txt.results ?? [] {
+    guard let s = o.topCandidates(1).first?.string else { continue }
+    print("TXT:\(s)")
+    if w > 0 && h > 0 && (s.contains("个性化") || s.contains("個人化") || s.localizedCaseInsensitiveContains("personalize")) {
+        let b = o.boundingBox
+        print("TAP:\(Int(b.midX * w)) \(Int((1.0 - b.midY) * h))")
+    }
+}
+SWIFT
+}
+
+extract_token() {
+  grep -oE ':8790/[a-z0-9]{8}' | head -n 1 | cut -d/ -f2 || true
+}
+
+read_token_priv() {
+  adb_run shell "run-as '$PKG' cat shared_prefs/phone_page.xml 2>/dev/null || su -c 'cat /data/data/$PKG/shared_prefs/phone_page.xml' 2>/dev/null" 2>/dev/null | sed -n 's/.*name="token">\([a-z0-9]\{8\}\)<.*/\1/p' | head -n 1 || true
+}
+
+scan_ui_xml() {
+  adb_run shell "(uiautomator dump /data/local/tmp/ui.xml >/dev/null 2>&1 || uiautomator dump /data/local/tmp/ui.xml >/dev/null 2>&1) && cat /data/local/tmp/ui.xml; rm -f /data/local/tmp/ui.xml" 2>/dev/null | python3 -c '
+import re, sys, xml.etree.ElementTree as ET
+s = sys.stdin.read()
+m = re.search(r":8790/[a-z0-9]{8}", s)
+if m:
+    print("UI:" + m.group(0))
+try:
+    for el in ET.fromstring(s).iter("node"):
+        t = (el.attrib.get("text") or "") + " " + (el.attrib.get("content-desc") or "")
+        if any(k in t.lower() for k in ("个性化", "個人化", "personalize")):
+            b = re.findall(r"\d+", el.attrib.get("bounds", ""))
+            if len(b) == 4:
+                x1, y1, x2, y2 = map(int, b)
+                print(f"TAP:{(x1 + x2) // 2} {(y1 + y2) // 2}")
+                break
+except Exception:
+    pass
+'
+}
+
+scan_ui() {
+  local out
+  out=$(scan_ui_xml || true)
+  if [[ -n "$out" ]]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  scan_screen
+}
+
+detect_token() {
+  local tok=""
+  tok=$(read_token_priv)
+  [[ -z "$tok" ]] && tok=$(scan_ui | extract_token)
+  printf '%s' "$tok"
+}
+
+probe_ui() {
+  local scan
+  scan=$(scan_ui)
+  UI_TOK=$(printf '%s\n' "$scan" | extract_token)
+  UI_TAP=$(printf '%s\n' "$scan" | sed -n 's/^TAP://p' | head -n 1)
+}
+
+auto_connect_phone() {
+  local tok="" pill="" wait_boot="" UI_TOK="" UI_TAP=""
+  tok=$(read_token_priv)
+  try_phone "$tok" && { echo "    已自动识别并连接手机管理页（token=${tok}）"; return 0; }
+
+  echo "    正在通过 ADB 自动打开「个性化」获取连接..."
+
+  wait_boot="sleep 0.5; "
+  [[ -z "$(adb_run shell pidof "$PKG" 2>/dev/null | tr -d '\r')" ]] && wait_boot="sleep 1.5; "
+  # 先按两次 DPAD_UP(19) 将焦点移出应用磁贴到顶栏，再用 KEYCODE_MENU(82) 直接呼出控制中心，
+  # 既避免落在应用磁贴上时触发应用上下文菜单，也避免右上角画中画/浮窗遮挡 StatusPill
+  adb_run shell "am start -W -n '$PKG/app.orchard.tv.MainActivity' >/dev/null 2>&1; ${wait_boot}input keyevent 19; sleep 0.15; input keyevent 19; sleep 0.15; input keyevent 82; sleep 0.6" >/dev/null 2>&1 || true
+
+  probe_ui
+  if [[ -z "$UI_TOK" && -z "$UI_TAP" ]]; then
+    adb_run shell "input keyevent 82; sleep 0.6" >/dev/null 2>&1 || true
+    probe_ui
+  fi
+  if [[ -z "$UI_TOK" && -z "$UI_TAP" ]]; then
+    # 兜底：依据 HomeScreen.kt 布局点击右上角 StatusPill（end=78dp, top=45dp）
+    pill=$(adb_run shell "wm size; wm density" 2>/dev/null | python3 -c '
+import re, sys
+s = sys.stdin.read()
+wm = re.findall(r"(\d+)x(\d+)", s)
+dm = re.findall(r"density:\s*(\d+)", s)
+w = int(wm[-1][0]) if wm else 1920
+d = int(dm[-1]) if dm else 320
+print(f"{w - 78 * d // 160} {45 * d // 160}")
+')
+    adb_run shell "input tap $pill; sleep 0.8" >/dev/null 2>&1 || true
+    probe_ui
+  fi
+  tok="$UI_TOK"
+  if [[ -z "$tok" && -n "$UI_TAP" ]]; then
+    adb_run shell "input tap $UI_TAP; sleep 0.7" >/dev/null 2>&1 || true
+    tok=$(scan_ui | extract_token)
+  fi
+
+  adb_run shell "input keyevent 4; input keyevent 4" >/dev/null 2>&1 || true
+  if try_phone "$tok"; then
+    echo "    已自动获取并连接手机管理页（token=${tok}）"
+    return 0
+  fi
+  return 1
+}
+
+ensure_phone() {
+  [[ -n "$URL" ]] && return 0
+  ((PHONE_SKIP)) && return 1
+  need curl python3
+  auto_connect_phone && return 0
+  local tok input
+  echo ""
+  echo "未能自动获取手机管理页连接：请确认电视亮屏并在「个性化」页面显示二维码。"
+  while true; do
+    ask "打开后直接回车自动识别，或手动输入 URL/token（输入 s 跳过）: " input
+    input=$(trim "$input")
+    if [[ "$input" == [Ss] ]]; then PHONE_SKIP=1; return 1; fi
+    if [[ -z "$input" ]]; then
+      tok=$(detect_token)
+      try_phone "$tok" && { echo "    已自动识别并连接手机管理页（token=${tok}）"; return 0; }
+    else
+      try_phone "$input" && return 0
+    fi
+    echo "    未识别或连接失败，请确认电视已打开「个性化」页面后重试，或输入 s 跳过。"
+  done
 }
 
 # ---- 主流程 ----

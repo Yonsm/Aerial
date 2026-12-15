@@ -112,10 +112,6 @@ with zipfile.ZipFile(sys.argv[1]) as z:
 PY
 }
 
-installed_version_code() {
-  adb_run shell dumpsys package "$1" 2>/dev/null | awk 'match($0, /versionCode=[0-9]+/) && !v { v = substr($0, RSTART + 12, RLENGTH - 12) } END { if (v) print v }' || true
-}
-
 repackage_apk() {
   local in_apk=$1 new_pkg=$2 out_apk="$TMP/repacked.apk" d bt
   for d in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Library/Android/sdk"; do
@@ -687,7 +683,9 @@ fi
 
 # 4. 检查版本并安装 APK（相同版本跳过改包与安装）
 APK_VER=$(apk_version_code "$APK")
-CUR_VER=$(installed_version_code "$TARGET_PKG")
+PKG_DUMP=$(adb_run shell dumpsys package "$TARGET_PKG" 2>/dev/null || true)
+CUR_VER=$(printf '%s\n' "$PKG_DUMP" | awk 'match($0, /versionCode=[0-9]+/) { print substr($0, RSTART + 12, RLENGTH - 12); exit }' || true)
+FRESH=0; [[ -z "$CUR_VER" ]] && FRESH=1
 echo ""
 if [[ -n "$APK_VER" && "$APK_VER" == "$CUR_VER" ]]; then
   PKG="$TARGET_PKG"
@@ -701,17 +699,23 @@ else
     if ask_yn "是否卸载旧版 ${PKG} 后重新安装（将清空旧数据）？" Y; then
       adb_run uninstall "$PKG" >/dev/null 2>&1 || true
       INSTALL_OUT=$(adb_run install "$APK" 2>&1) || true
+      FRESH=1
     fi
   fi
   echo "$INSTALL_OUT"
   [[ "$INSTALL_OUT" == *Success* ]] || die "APK 安装失败"
 fi
 
-# 5. 可选清空数据恢复默认
-echo ""
-if ask_yn "是否先执行 pm clear 清空 ${PKG} 数据以恢复出厂默认？" N; then
-  adb_run shell pm clear "$PKG" >/dev/null
-  echo "    已清空 ${PKG} 数据"
+# 5. 可选清空数据恢复默认（初次安装、卸载重装或刚 clear 过则跳过）
+if ((!FRESH)); then
+  U0=$(printf '%s\n' "$PKG_DUMP" | grep -m1 'User 0:.*stopped=' || true)
+  if [[ "$U0" != *notLaunched=true* ]] && ! [[ "$U0" == *stopped=true* && "$PKG_DUMP" != *"ACCESS_FINE_LOCATION: granted=true"* ]]; then
+    echo ""
+    if ask_yn "是否先执行 pm clear 清空 ${PKG} 数据以恢复出厂默认？" N; then
+      adb_run shell pm clear "$PKG" >/dev/null
+      echo "    已清空 ${PKG} 数据"
+    fi
+  fi
 fi
 
 # 6. 应用默认配置

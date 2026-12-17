@@ -116,7 +116,7 @@ repackage_apk() {
   local in_apk=$1 new_pkg=$2 out_apk="$TMP/repacked.apk" d bt
   for d in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Library/Android/sdk"; do
     [[ -n "$d" ]] || continue
-    bt=$(ls -1d "$d"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)
+    bt=$(ls -1d "$d"/build-tools/*/ 2>/dev/null | sort -V | tail -n 1 || true)
     [[ -n "$bt" ]] && export PATH="$bt:$PATH" && break
   done
   need apktool zipalign apksigner python3

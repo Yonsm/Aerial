@@ -137,6 +137,8 @@ orig = m_pkg.group(1)
 xml = re.sub(r'(android:name=")(\.[^"]+")', lambda m: f"{m.group(1)}{orig}{m.group(2)}", xml)
 xml = re.sub(rf'(\bpackage="){re.escape(orig)}"', rf'\g<1>{target}"', xml, count=1)
 xml = re.sub(rf'(android:authorities="){re.escape(orig)}(?=[."])', rf'\g<1>{target}', xml)
+# AndroidX 动态广播接收器权限声明（<permission>/<uses-permission>）必须随包名重命名，否则 targetSdk>=34 启动即崩溃
+xml = xml.replace(f'"{orig}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"', f'"{target}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"')
 open(mf, "w", encoding="utf-8").write(xml)
 
 for rel in ("res/xml/revival_account.xml", "res/xml/revival_sync.xml"):

@@ -307,7 +307,7 @@ read_token_priv() {
 }
 
 scan_ui_xml() {
-  adb_run shell "(uiautomator dump /data/local/tmp/ui.xml >/dev/null 2>&1 || uiautomator dump /data/local/tmp/ui.xml >/dev/null 2>&1) && cat /data/local/tmp/ui.xml; rm -f /data/local/tmp/ui.xml" 2>/dev/null | python3 -c '
+  adb_run shell "(uiautomator dump /data/local/tmp/ui.xml >/dev/null 2>&1 || uiautomator dump >/dev/null 2>&1); cat /data/local/tmp/ui.xml 2>/dev/null; rm -f /data/local/tmp/ui.xml" 2>/dev/null | python3 -c '
 import re, sys, xml.etree.ElementTree as ET
 s = sys.stdin.read()
 m = re.search(r":8790/[a-z0-9]{8}", s)
